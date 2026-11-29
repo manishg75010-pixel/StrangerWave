@@ -105,7 +105,6 @@ function resetChat(message) {
 
 function getProfileOptions() {
   return {
-    ageRange: document.getElementById("ageRange").value,
     gender: document.getElementById("gender").value
   };
 }
@@ -405,10 +404,18 @@ socket.on("chat-list", list => {
       directTitleEl.textContent = current.name;
       removeContactButton.disabled = false;
     } else {
-      selectedContactId = "";
-      directTitleEl.textContent = "Select someone to chat";
-      directInput.disabled = true; directSendButton.disabled = true; imageButton.disabled = true; removeContactButton.disabled = true;
-      showEmptyDirectMessage("This contact is no longer in your Chat List.");
+      const stillOnline = currentOnlineUsers.some(person => person.userId === selectedContactId);
+      if (stillOnline) {
+        directTitleEl.textContent = selectedContactName || "Online user";
+        removeContactButton.disabled = true;
+        // An online user can be contacted before a saved Chat List row exists.
+      } else {
+        selectedContactId = "";
+        selectedContactName = "";
+        directTitleEl.textContent = "Select someone to chat";
+        directInput.disabled = true; directSendButton.disabled = true; imageButton.disabled = true; removeContactButton.disabled = true;
+        showEmptyDirectMessage("This contact is no longer online or saved in your Chat List.");
+      }
     }
   }
 });
@@ -434,7 +441,7 @@ socket.on("chat-history", data => {
 socket.on("private-message", message => {
   if (!message) return;
   if (message.contactId === selectedContactId) renderDirectMessage(message);
-  if (directStatusEl) directStatusEl.textContent = "Message sent. Recent history is saved for 7 days.";
+  if (directStatusEl) directStatusEl.textContent = "Message delivered.";
 });
 socket.on("contact-removed", contactId => {
   savedContacts = savedContacts.filter(item => item.contactId !== contactId);
