@@ -20,7 +20,7 @@ app.use(express.static(path.join(__dirname, "public")));
 app.get("/health", (_req, res) => res.json({ status: "ok" }));
 app.get("/chat-image/:fileId", async (req, res) => {
   try {
-    if (!storage || !/^[a-zA-Z0-9._-]{1,36}$/.test(req.params.fileId)) return res.sendStatus(404);
+    if (!storageReady || !storage || !/^[a-zA-Z0-9._-]{1,36}$/.test(req.params.fileId)) return res.sendStatus(404);
     const file = await storage.getFileView({ bucketId: process.env.APPWRITE_BUCKET_ID, fileId: req.params.fileId });
     res.set("Cache-Control", "private, max-age=300");
     res.type("image/jpeg").send(Buffer.from(file));
@@ -31,20 +31,52 @@ const appwriteReady = Boolean(
   process.env.APPWRITE_ENDPOINT && process.env.APPWRITE_PROJECT_ID &&
   process.env.APPWRITE_API_KEY && process.env.APPWRITE_DATABASE_ID &&
   process.env.APPWRITE_USERS_TABLE_ID && process.env.APPWRITE_CHAT_LIST_TABLE_ID &&
-  process.env.APPWRITE_MESSAGES_TABLE_ID && process.env.APPWRITE_BUCKET_ID
+  process.env.APPWRITE_MESSAGES_TABLE_ID
+);
+const storageReady = Boolean(
+  process.env.APPWRITE_ENDPOINT && process.env.APPWRITE_PROJECT_ID &&
+  process.env.APPWRITE_API_KEY && process.env.APPWRITE_BUCKET_ID
 );
 let tablesDB = null;
 let storage = null;
-if (appwriteReady) {
+if (appwriteReady || storageReady) {
   const client = new sdk.Client()
     .setEndpoint(process.env.APPWRITE_ENDPOINT)
     .setProject(process.env.APPWRITE_PROJECT_ID)
     .setKey(process.env.APPWRITE_API_KEY);
-  tablesDB = new sdk.TablesDB(client);
-  storage = new sdk.Storage(client);
-} else {
-  console.warn("Appwrite is not configured. Persistent chats are disabled.");
+  if (appwriteReady) tablesDB = new sdk.TablesDB(client);
+  if (storageReady) storage = new sdk.Storage(client);
 }
+if (!appwriteReady) {
+  console.warn("Appwrite database is not configured. Direct messages can work live only; chat history will not be saved.");
+}
+if (!storageReady) {
+  console.warn("Appwrite Storage is not configured. Image sending is disabled until APPWRITE_ENDPOINT, APPWRITE_PROJECT_ID, APPWRITE_API_KEY and APPWRITE_BUCKET_ID are set.");
+}
+
+// Diagnostic endpoint: verifies Render environment variables and Appwrite access without exposing secrets.
+app.get("/health/appwrite", async (_req, res) => {
+  const required = ["APPWRITE_ENDPOINT", "APPWRITE_PROJECT_ID", "APPWRITE_API_KEY", "APPWRITE_DATABASE_ID", "APPWRITE_USERS_TABLE_ID", "APPWRITE_CHAT_LIST_TABLE_ID", "APPWRITE_MESSAGES_TABLE_ID", "APPWRITE_BUCKET_ID"];
+  const missing = required.filter(name => !process.env[name]);
+  const checks = { usersTable: false, chatListTable: false, messagesTable: false, bucket: false };
+  const errors = {};
+  if (appwriteReady) {
+    for (const [label, tableId] of [["usersTable", USERS], ["chatListTable", CONTACTS], ["messagesTable", MESSAGES]]) {
+      try {
+        await tablesDB.listRows({ databaseId: DB, tableId, queries: [sdk.Query.limit(1)] });
+        checks[label] = true;
+      } catch (error) { errors[label] = `${error.code || "error"}: ${error.message || "Table access failed"}`; }
+    }
+  }
+  if (storageReady && storage) {
+    try {
+      await storage.listFiles({ bucketId: BUCKET, queries: [sdk.Query.limit(1)] });
+      checks.bucket = true;
+    } catch (error) { errors.bucket = `${error.code || "error"}: ${error.message || "Bucket access failed"}`; }
+  }
+  const ok = appwriteReady && storageReady && checks.usersTable && checks.chatListTable && checks.messagesTable && checks.bucket;
+  res.status(ok ? 200 : 503).json({ status: ok ? "ok" : "needs-configuration", configured: appwriteReady, storageConfigured: storageReady, missing, checks, errors, note: "Never share APPWRITE_API_KEY. Secret values are not returned." });
+});
 
 const DB = process.env.APPWRITE_DATABASE_ID;
 const USERS = process.env.APPWRITE_USERS_TABLE_ID;
@@ -257,7 +289,7 @@ function startBotChat(socket) {
 }
 function findStranger(socket, profile = {}) {
   removeFromWaiting(socket.id); clearTimer(botTimers, socket.id); disconnectPartner(socket); endBotChat(socket);
-  socket.data.profile = { ageRange: String(profile.ageRange || ""), gender: String(profile.gender || "") };
+  socket.data.profile = { gender: String(profile.gender || "") };
   for (const waitingId of waitingUsers) {
     const waitingSocket = io.sockets.sockets.get(waitingId);
     if (!waitingSocket || partners.has(waitingId) || waitingSocket.data.botMode) { removeFromWaiting(waitingId); continue; }
@@ -322,39 +354,87 @@ io.on("connection", socket => {
 
   socket.on("get-chat-history", async contactId => {
     try { const userId = socket.data.userId; if (!userId || typeof contactId !== "string") return;
-      const mine = await findRows(CONTACTS, "owner_id", userId);
-      if (!mine.some(row => row.contact_id === contactId)) { socket.emit("chat-history", { contactId, messages: [] }); return; }
-      socket.emit("chat-history", { contactId, messages: await getHistory(createConversationId(userId, contactId)) });
+      const mine = appwriteReady ? await findRows(CONTACTS, "owner_id", userId) : [];
+      const alreadySaved = mine.some(row => row.contact_id === contactId);
+      const contactIsOnline = sessions.has(contactId);
+      if (!alreadySaved && !contactIsOnline) { socket.emit("chat-history", { contactId, messages: [] }); return; }
+      socket.emit("chat-history", { contactId, messages: alreadySaved ? await getHistory(createConversationId(userId, contactId)) : [] });
     } catch (error) { socket.emit("feature-error", error.message || "Could not load chat history."); }
   });
   socket.on("private-message", async payload => {
     try {
       const userId = socket.data.userId, contactId = safeText(payload?.contactId, 60), text = safeText(payload?.text, 1000), id = safeText(payload?.id, 100);
-      if (!appwriteReady || !userId || !contactId || !id || !text || !sessions.has(contactId)) throw new Error("This user is not online or chat storage is unavailable.");
-      const [userRows, contactRows] = await Promise.all([findRows(CONTACTS, "owner_id", userId), findRows(CONTACTS, "owner_id", contactId)]);
-      if (!userRows.some(row => row.contact_id === contactId) && userRows.length >= MAX_CONTACTS) throw new Error("Your Chat List is full (100 contacts maximum).");
-      const other = sessions.get(contactId); const conversationId = await addContactPair(userId, contactId, socket.data.displayName, other.displayName, text);
-      const saved = await saveMessage({ conversationId, senderId: userId, receiverId: contactId, text });
-      const packet = { id: saved?.$id || id, senderId: userId, senderName: socket.data.displayName, text, type: "text", createdAt: nowISO() };
-      socket.emit("private-message", { ...packet, mine: true, contactId }); other.socket.emit("private-message", { ...packet, mine: false, contactId: userId });
-      await Promise.all([sendChatList(userId), sendChatList(contactId)]);
+      const other = sessions.get(contactId);
+      if (!userId || !contactId || !id || !text || !other?.socket?.connected) throw new Error("This user is offline. Choose someone from Online users.");
+      // Deliver live first: a database/history problem must not block the actual chat message.
+      const packet = { id, senderId: userId, senderName: socket.data.displayName, text, type: "text", createdAt: nowISO() };
+      socket.emit("private-message", { ...packet, mine: true, contactId });
+      other.socket.emit("private-message", { ...packet, mine: false, contactId: userId });
+      if (appwriteReady) {
+        try {
+          const conversationId = await addContactPair(userId, contactId, socket.data.displayName, other.displayName, text);
+          await saveMessage({ conversationId, senderId: userId, receiverId: contactId, text });
+          await Promise.all([sendChatList(userId), sendChatList(contactId)]);
+        } catch (saveError) {
+          console.error("Private message history save failed:", saveError.code || "", saveError.message || saveError);
+          socket.emit("feature-error", "Message delivered. Chat history could not be saved; check Appwrite database settings.");
+        }
+      } else {
+        socket.emit("feature-error", "Message delivered live. Chat history is not being saved because Appwrite database is not configured.");
+      }
     } catch (error) { socket.emit("feature-error", error.message || "Message could not be sent."); }
   });
   socket.on("private-image", async payload => {
+    let uploadedFileId = "";
     try {
-      const userId = socket.data.userId, contactId = safeText(payload?.contactId, 60);
-      if (!appwriteReady || !userId || !sessions.has(contactId)) throw new Error("User is offline or image storage is unavailable.");
-      const dataUrl = String(payload?.dataUrl || ""); const match = dataUrl.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
+      const userId = socket.data.userId;
+      const contactId = safeText(payload?.contactId, 60);
+      if (!userId) throw new Error("Your chat session is not ready. Refresh the page and try again.");
+      if (!storageReady || !storage) throw new Error("Appwrite Image Storage is not configured. Check APPWRITE_BUCKET_ID and the API key files.read/files.write permissions in Render.");
+      const other = sessions.get(contactId);
+      if (!other?.socket?.connected) throw new Error("This user is offline. Choose an online user again.");
+      const dataUrl = String(payload?.dataUrl || "");
+      const match = dataUrl.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/);
       if (!match) throw new Error("Only JPG, PNG or WebP images are allowed.");
-      const buffer = Buffer.from(match[2], "base64"); if (!buffer.length || buffer.length > 200 * 1024) throw new Error("Image must be 200 KB or smaller.");
-      const other = sessions.get(contactId); const conversationId = await addContactPair(userId, contactId, socket.data.displayName, other.displayName, "[Image]");
-      const file = await storage.createFile({ bucketId: BUCKET, fileId: uniqueId(), file: sdk.InputFile.fromBuffer(buffer, `chat-${Date.now()}.${match[1]}`) });
-      const saved = await saveMessage({ conversationId, senderId: userId, receiverId: contactId, type: "image", fileId: file.$id });
-      const imageUrl = `/chat-image/${file.$id}`;
-      const packet = { id: saved?.$id, senderId: userId, senderName: socket.data.displayName, type: "image", imageUrl, createdAt: nowISO() };
-      socket.emit("private-message", { ...packet, mine: true, contactId }); other.socket.emit("private-message", { ...packet, mine: false, contactId: userId });
-      await Promise.all([sendChatList(userId), sendChatList(contactId)]);
-    } catch (error) { socket.emit("feature-error", error.message || "Image could not be sent."); }
+      const buffer = Buffer.from(match[2], "base64");
+      if (!buffer.length || buffer.length > 200 * 1024) throw new Error("Image must be 200 KB or smaller.");
+
+      await storage.listFiles({ bucketId: BUCKET, queries: [sdk.Query.limit(1)] });
+      const extension = match[1] === "jpeg" ? "jpg" : match[1];
+      const file = await storage.createFile({
+        bucketId: BUCKET,
+        fileId: uniqueId(),
+        file: sdk.InputFile.fromBuffer(buffer, `chat-${Date.now()}.${extension}`)
+      });
+      uploadedFileId = file.$id;
+      const packet = { id: uniqueId(), senderId: userId, senderName: socket.data.displayName, type: "image", imageUrl: `/chat-image/${file.$id}`, createdAt: nowISO() };
+      // Storage upload is enough for live delivery. Database history is best-effort.
+      socket.emit("private-message", { ...packet, mine: true, contactId });
+      other.socket.emit("private-message", { ...packet, mine: false, contactId: userId });
+      if (appwriteReady) {
+        try {
+          const conversationId = await addContactPair(userId, contactId, socket.data.displayName, other.displayName, "[Image]");
+          await saveMessage({ conversationId, senderId: userId, receiverId: contactId, type: "image", fileId: file.$id });
+          await Promise.all([sendChatList(userId), sendChatList(contactId)]);
+        } catch (saveError) {
+          console.error("Image history save failed:", saveError.code || "", saveError.message || saveError);
+          socket.emit("feature-error", "Image delivered. Chat history could not be saved; check Appwrite database settings.");
+        }
+      } else {
+        socket.emit("feature-error", "Image delivered live. Chat history is not being saved because Appwrite database is not configured.");
+      }
+    } catch (error) {
+      if (uploadedFileId && storage) {
+        try { await storage.deleteFile({ bucketId: BUCKET, fileId: uploadedFileId }); } catch (_) {}
+      }
+      console.error("Private image send failed:", error.code || "", error.message || error);
+      const message = error.code === 401 || error.code === 403
+        ? "Appwrite denied image access. Check API key files.read and files.write permissions."
+        : error.code === 404
+          ? "Appwrite bucket or file was not found. Check APPWRITE_BUCKET_ID."
+          : error.message || "Image could not be sent.";
+      socket.emit("feature-error", message);
+    }
   });
   socket.on("remove-contact", async contactId => {
     try { await removeContactPair(socket.data.userId, safeText(contactId, 60)); socket.emit("contact-removed", contactId); }
