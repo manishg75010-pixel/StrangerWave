@@ -244,6 +244,20 @@ function sendDirectMessage(socket, message, type) {
     return;
   }
 
+  // A receiver's block list is enforced by the server for both text and images.
+  if (
+    socket.data.userId &&
+    targetSocket.data.blockedUserIds instanceof Set &&
+    targetSocket.data.blockedUserIds.has(socket.data.userId)
+  ) {
+    socket.emit("direct-message-status", {
+      id,
+      status: "failed",
+      error: "This user does not accept your direct messages."
+    });
+    return;
+  }
+
   if (type === "text") {
     const text = typeof message.text === "string"
       ? message.text.trim()
@@ -304,6 +318,7 @@ io.on("connection", (socket) => {
   socket.data.botReplyIndex = 0;
   socket.data.displayName = `User ${nextUserNumber++}`;
   socket.data.userId = "";
+  socket.data.blockedUserIds = new Set();
 
   socket.emit("your-name", socket.data.displayName);
   socket.emit("status", "Ready to chat. Press Find Stranger.");
@@ -344,6 +359,14 @@ io.on("connection", (socket) => {
     if (typeof callback === "function") {
       callback({ ok: true, userId });
     }
+  });
+
+  // Keep the user's blocked contacts on the server so Direct Messages are rejected.
+  socket.on("set-blocked-users", (userIds) => {
+    if (!Array.isArray(userIds)) return;
+    socket.data.blockedUserIds = new Set(
+      userIds.slice(0, 100).map(cleanUserId).filter(Boolean)
+    );
   });
 
   // Check whether a saved user is online.
