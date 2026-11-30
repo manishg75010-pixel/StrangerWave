@@ -27,10 +27,34 @@ let directChatMode = false;
 const messageElements = new Map();
 const seenMessages = new Set();
 
+const MAX_CHAT_CONTACTS = 100;
+
+function activeContactCount() {
+  return chatContacts.filter(item => !item.removed).length;
+}
+
+function syncFindButtonState() {
+  const full = activeContactCount() >= MAX_CHAT_CONTACTS;
+
+  // The random-match controls remain available while a saved Direct Chat is open.
+  // Find/Next leave Direct Chat and start a fresh random search.
+  findButton.disabled = !termsCheckbox.checked || full || connectedToStranger;
+  nextButton.disabled = full || (!connectedToStranger && !directChatMode);
+  disconnectButton.disabled = !connectedToStranger && !directChatMode;
+
+  if (connectedToStranger) {
+    findButton.textContent = "✓ Connected";
+  } else if (full) {
+    findButton.textContent = "Chat List Full (100/100)";
+  } else {
+    findButton.textContent = "✦ Find Stranger";
+  }
+}
+
 findButton.disabled = !termsCheckbox.checked;
 
 termsCheckbox.addEventListener("change", () => {
-  findButton.disabled = !termsCheckbox.checked;
+  syncFindButtonState();
 });
 
 // --------------------------------------------------
@@ -157,13 +181,13 @@ function saveContacts() {
 }
 
 function addContact(userId, name) {
-  if (!userId || userId === myUserId) return;
+  if (!userId || userId === myUserId) return false;
 
-  let contact = chatContacts.find(
-    item => item.userId === userId
-  );
+  let contact = chatContacts.find(item => item.userId === userId);
 
   if (!contact) {
+    if (activeContactCount() >= MAX_CHAT_CONTACTS) return false;
+
     contact = {
       userId,
       name: name || "User",
@@ -171,14 +195,26 @@ function addContact(userId, name) {
       blocked: false,
       removed: false
     };
-
     chatContacts.push(contact);
   } else {
+    if (contact.removed && activeContactCount() >= MAX_CHAT_CONTACTS) return false;
+    contact.removed = false;
     contact.name = name || contact.name;
   }
 
   saveContacts();
   renderChatList();
+  syncFindButtonState();
+  return true;
+}
+
+function syncBlockedUsersWithServer() {
+  if (!socket.connected) return;
+  const blockedIds = chatContacts
+    .filter(item => item.blocked)
+    .map(item => item.userId)
+    .slice(0, MAX_CHAT_CONTACTS);
+  socket.emit("set-blocked-users", blockedIds);
 }
 
 function renderChatList() {
@@ -218,7 +254,7 @@ function renderChatList() {
     }
 
     const name = document.createElement("span");
-    name.textContent = contact.name || `User ${index + 1}`;
+    name.textContent = `User ${index + 1}`;
 
     openButton.append(dot, name);
 
@@ -231,14 +267,17 @@ function renderChatList() {
     const removeButton = document.createElement("button");
     removeButton.type = "button";
     removeButton.textContent = "Remove";
+    removeButton.disabled = Boolean(contact.blocked);
 
     removeButton.addEventListener("click", () => {
       contact.removed = true;
       contact.status = "offline";
       saveContacts();
       renderChatList();
+      syncFindButtonState();
+      syncBlockedUsersWithServer();
 
-      if (currentPartnerUserId === contact.userId) {
+      if (directChatMode && currentPartnerUserId === contact.userId) {
         directChatMode = false;
         currentPartnerUserId = "";
         resetChat("This contact was removed from your list.");
@@ -247,18 +286,21 @@ function renderChatList() {
 
     const blockButton = document.createElement("button");
     blockButton.type = "button";
-    blockButton.textContent = contact.blocked ? "Unblock" : "Block";
+    blockButton.textContent = contact.blocked ? "Blocked" : "Block";
+    blockButton.disabled = Boolean(contact.blocked);
 
     blockButton.addEventListener("click", () => {
-      contact.blocked = !contact.blocked;
+      if (contact.blocked) return;
+      contact.blocked = true;
       saveContacts();
       renderChatList();
+      syncBlockedUsersWithServer();
 
-      if (contact.blocked &&
-          currentPartnerUserId === contact.userId) {
+      // Blocking stops Direct Messages only. An active random chat may continue.
+      if (directChatMode && currentPartnerUserId === contact.userId) {
         directChatMode = false;
         currentPartnerUserId = "";
-        resetChat("This contact is blocked.");
+        resetChat("This contact is blocked. Random matching is still available.");
       }
     });
 
@@ -639,10 +681,8 @@ async function openDirectChat(contact) {
   input.disabled = false;
   sendButton.disabled = false;
   input.placeholder = `Message ${contact.name}…`;
-  nextButton.disabled = true;
-  disconnectButton.disabled = true;
-  findButton.disabled = true;
   document.getElementById("swImageButton").disabled = false;
+  syncFindButtonState();
 
   setStatus(`Chatting with ${contact.name}`);
 
@@ -663,12 +703,11 @@ function resetChat(message) {
   input.placeholder = "Find a stranger first…";
   nextButton.disabled = true;
   disconnectButton.disabled = true;
-  findButton.disabled = !termsCheckbox.checked;
+  findButton.textContent = "✦ Find Stranger";
+  syncFindButtonState();
 
   const imageButton = document.getElementById("swImageButton");
   if (imageButton) imageButton.disabled = true;
-
-  findButton.textContent = "✦ Find Stranger";
 
   if (message) addMessage(message, "system");
 }
@@ -685,6 +724,12 @@ function getProfileOptions() {
 // --------------------------------------------------
 
 findButton.addEventListener("click", () => {
+  if (activeContactCount() >= MAX_CHAT_CONTACTS) {
+    setStatus("Your Chat List is full (100/100). Remove a contact to find another stranger.");
+    syncFindButtonState();
+    return;
+  }
+
   if (!termsCheckbox.checked) {
     setStatus("Please accept the Terms & Conditions first.");
     termsCheckbox.focus();
@@ -692,7 +737,13 @@ findButton.addEventListener("click", () => {
   }
 
   directChatMode = false;
+  connectedToStranger = false;
   currentPartnerUserId = "";
+  input.disabled = true;
+  sendButton.disabled = true;
+  nextButton.disabled = true;
+  disconnectButton.disabled = true;
+  document.getElementById("swImageButton").disabled = true;
 
   messages.innerHTML = "";
   messageElements.clear();
@@ -705,6 +756,12 @@ findButton.addEventListener("click", () => {
 });
 
 nextButton.addEventListener("click", () => {
+  if (activeContactCount() >= MAX_CHAT_CONTACTS) {
+    setStatus("Your Chat List is full (100/100). Remove a contact before finding another stranger.");
+    syncFindButtonState();
+    return;
+  }
+
   directChatMode = false;
   currentPartnerUserId = "";
 
@@ -725,6 +782,8 @@ nextButton.addEventListener("click", () => {
 });
 
 disconnectButton.addEventListener("click", () => {
+  // Also close the visible saved Direct Chat. The server event safely clears
+  // any random-chat pairing that may still be active behind the Direct Chat.
   socket.emit("disconnect-stranger");
   resetChat("You disconnected.");
   setStatus("Disconnected");
@@ -807,10 +866,12 @@ saveNameButton?.addEventListener("click", () => {
 
 socket.on("connect", () => {
   socket.emit("register-user", myUserId);
+  syncBlockedUsersWithServer();
 });
 
 socket.on("user-registration", (result) => {
   if (result?.ok) {
+    syncBlockedUsersWithServer();
     socket.emit(
       "check-user-presence",
       chatContacts
@@ -839,8 +900,8 @@ socket.on("status", (message) => {
     findButton.disabled = true;
     findButton.textContent = "Searching…";
   } else if (!connectedToStranger) {
-    findButton.disabled = !termsCheckbox.checked;
     findButton.textContent = "✦ Find Stranger";
+    syncFindButtonState();
   }
 });
 
@@ -858,10 +919,11 @@ socket.on("matched", (data) => {
   input.disabled = false;
   sendButton.disabled = false;
   input.placeholder = "Type a message…";
-  nextButton.disabled = false;
+  nextButton.disabled = activeContactCount() >= MAX_CHAT_CONTACTS;
   disconnectButton.disabled = false;
   findButton.disabled = true;
   findButton.textContent = "✓ Connected";
+  syncFindButtonState();
 
   document.getElementById("swImageButton").disabled = false;
 
@@ -946,7 +1008,7 @@ socket.on("direct-chat-message", async (message) => {
 
   if (contact?.blocked || contact?.removed) return;
 
-  addContact(senderId, message.senderName || "User");
+  if (!addContact(senderId, message.senderName || "User")) return;
 
   if (message.type === "image" && message.image) {
     await saveChatMessage(senderId, {
@@ -1030,6 +1092,7 @@ socket.on("user-presence-list", (result) => {
 
   saveContacts();
   renderChatList();
+  syncFindButtonState();
 });
 
 socket.on("partner-left", () => {
@@ -1081,6 +1144,8 @@ async function startStrangerWave() {
 
   createChatListUI();
   createImageUI();
+  syncFindButtonState();
+  syncBlockedUsersWithServer();
 
   if (!connectedToStranger && !directChatMode) {
     document.getElementById("swImageButton").disabled = true;
