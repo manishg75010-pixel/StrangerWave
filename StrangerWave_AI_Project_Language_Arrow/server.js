@@ -1,3 +1,4 @@
+
 const express = require("express");
 const http = require("http");
 const path = require("path");
@@ -5,11 +6,15 @@ const { Server } = require("socket.io");
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server);
+
+const io = new Server(server, {
+  maxHttpBufferSize: 8e6
+});
 
 const PORT = process.env.PORT || 3000;
 const SEARCH_TIMEOUT = 30_000;
 const BOT_REPLY_DELAY = 600;
+const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
 
 app.use(express.static(path.join(__dirname, "public")));
 
@@ -22,6 +27,9 @@ const partners = new Map();
 const searchTimers = new Map();
 const botTimers = new Map();
 
+// Stable browser user ID -> active socket
+const activeUsers = new Map();
+
 let nextUserNumber = 1;
 
 function cleanName(value) {
@@ -29,8 +37,22 @@ function cleanName(value) {
   return value.replace(/[<>]/g, "").trim().slice(0, 24);
 }
 
+function cleanUserId(value) {
+  if (typeof value !== "string") return "";
+  return value.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
+}
+
 function broadcastOnlineCount() {
   io.emit("online-count", io.engine.clientsCount);
+}
+
+function broadcastUserStatus(userId, online) {
+  if (!userId) return;
+
+  io.emit("user-presence", {
+    userId,
+    online
+  });
 }
 
 function clearSearchTimer(id) {
@@ -136,14 +158,11 @@ function startBotChat(socket) {
     "status",
     "No stranger found in 30 seconds. Your free virtual companion is ready."
   );
-  socket.emit(
-    "chat-message",
-    {
-      id: `bot-welcome-${Date.now()}`,
-      text: "Hi! 👋 I'm StrangerWave's free virtual companion, not a real person. What would you like to talk about?",
-      senderName: "StrangerWave Bot"
-    }
-  );
+  socket.emit("chat-message", {
+    id: `bot-welcome-${Date.now()}`,
+    text: "Hi! 👋 I'm StrangerWave's free virtual companion, not a real person. What would you like to talk about?",
+    senderName: "StrangerWave Bot"
+  });
 }
 
 function findStranger(socket, profile = {}) {
@@ -178,8 +197,15 @@ function findStranger(socket, profile = {}) {
     socket.data.botMode = false;
     waitingSocket.data.botMode = false;
 
-    socket.emit("matched", { partnerName: waitingSocket.data.displayName });
-    waitingSocket.emit("matched", { partnerName: socket.data.displayName });
+    socket.emit("matched", {
+      partnerName: waitingSocket.data.displayName,
+      partnerUserId: waitingSocket.data.userId || ""
+    });
+
+    waitingSocket.emit("matched", {
+      partnerName: socket.data.displayName,
+      partnerUserId: socket.data.userId || ""
+    });
 
     socket.emit("status", "Connected to a stranger!");
     waitingSocket.emit("status", "Connected to a stranger!");
@@ -197,17 +223,149 @@ function findStranger(socket, profile = {}) {
   searchTimers.set(socket.id, timer);
 }
 
+// Send a private message to a saved Chat List user.
+function sendDirectMessage(socket, message, type) {
+  const targetUserId = cleanUserId(message?.toUserId);
+  const id = String(message?.id || "").slice(0, 100);
+
+  if (!targetUserId || !id) return;
+
+  const targetSocketId = activeUsers.get(targetUserId);
+  const targetSocket = targetSocketId
+    ? io.sockets.sockets.get(targetSocketId)
+    : null;
+
+  if (!targetSocket || !targetSocket.connected) {
+    socket.emit("direct-message-status", {
+      id,
+      status: "failed",
+      error: "User is offline."
+    });
+    return;
+  }
+
+  if (type === "text") {
+    const text = typeof message.text === "string"
+      ? message.text.trim()
+      : "";
+
+    if (!text || text.length > 1000) return;
+
+    targetSocket.emit("direct-chat-message", {
+      id,
+      text,
+      type: "text",
+      senderUserId: socket.data.userId,
+      senderName: socket.data.displayName
+    });
+  }
+
+  if (type === "image") {
+    const image = message.image;
+
+    if (
+      typeof image !== "string" ||
+      !/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(image)
+    ) {
+      socket.emit("direct-message-status", {
+        id,
+        status: "failed",
+        error: "Invalid image."
+      });
+      return;
+    }
+
+    if (Buffer.byteLength(image, "utf8") > MAX_IMAGE_SIZE) {
+      socket.emit("direct-message-status", {
+        id,
+        status: "failed",
+        error: "Image is too large. Maximum size is 5 MB."
+      });
+      return;
+    }
+
+    targetSocket.emit("direct-chat-message", {
+      id,
+      type: "image",
+      image,
+      senderUserId: socket.data.userId,
+      senderName: socket.data.displayName
+    });
+  }
+
+  socket.emit("direct-message-status", {
+    id,
+    status: "sent"
+  });
+}
+
 io.on("connection", (socket) => {
   socket.data.botMode = false;
   socket.data.botReplyIndex = 0;
   socket.data.displayName = `User ${nextUserNumber++}`;
+  socket.data.userId = "";
 
   socket.emit("your-name", socket.data.displayName);
   socket.emit("status", "Ready to chat. Press Find Stranger.");
   broadcastOnlineCount();
 
+  // Register a stable ID created by the browser.
+  socket.on("register-user", (value, callback) => {
+    const userId = cleanUserId(value);
+
+    if (!userId || userId.length < 8) {
+      if (typeof callback === "function") {
+        callback({ ok: false, error: "Invalid user ID." });
+      }
+      return;
+    }
+
+    const oldSocketId = activeUsers.get(userId);
+
+    if (oldSocketId && oldSocketId !== socket.id) {
+      const oldSocket = io.sockets.sockets.get(oldSocketId);
+
+      if (oldSocket) {
+        oldSocket.data.userId = "";
+        oldSocket.emit("session-replaced");
+      }
+    }
+
+    socket.data.userId = userId;
+    activeUsers.set(userId, socket.id);
+
+    socket.emit("user-registration", {
+      ok: true,
+      userId
+    });
+
+    broadcastUserStatus(userId, true);
+
+    if (typeof callback === "function") {
+      callback({ ok: true, userId });
+    }
+  });
+
+  // Check whether a saved user is online.
+  socket.on("check-user-presence", (userIds) => {
+    if (!Array.isArray(userIds)) return;
+
+    const result = {};
+
+    for (const value of userIds.slice(0, 100)) {
+      const userId = cleanUserId(value);
+      const socketId = activeUsers.get(userId);
+      result[userId] = Boolean(
+        socketId && io.sockets.sockets.get(socketId)?.connected
+      );
+    }
+
+    socket.emit("user-presence-list", result);
+  });
+
   socket.on("set-name", (value, callback) => {
     const name = cleanName(value);
+
     if (!name) {
       if (typeof callback === "function")
         callback({ ok: false, error: "Please enter a valid name." });
@@ -227,11 +385,14 @@ io.on("connection", (socket) => {
     findStranger(socket, profile || {});
   });
 
+  // Existing random-chat text messages.
   socket.on("chat-message", (message) => {
     if (!message || typeof message !== "object") return;
 
     const id = String(message.id || "").slice(0, 100);
-    const text = typeof message.text === "string" ? message.text.trim() : "";
+    const text = typeof message.text === "string"
+      ? message.text.trim()
+      : "";
 
     if (!id || !text || text.length > 1000) return;
 
@@ -257,6 +418,7 @@ io.on("connection", (socket) => {
     }
 
     const partnerId = partners.get(socket.id);
+
     if (!partnerId) {
       socket.emit("message-status", { id, status: "failed" });
       return;
@@ -282,6 +444,72 @@ io.on("connection", (socket) => {
     socket.emit("message-status", { id, status: "sent" });
   });
 
+  // Send an image in the current random chat.
+  socket.on("chat-image", (message, callback) => {
+    const id = String(message?.id || "").slice(0, 100);
+    const image = message?.image;
+
+    if (
+      !id ||
+      typeof image !== "string" ||
+      !/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(image)
+    ) {
+      if (typeof callback === "function") {
+        callback({ ok: false, error: "Invalid image." });
+      }
+      return;
+    }
+
+    if (Buffer.byteLength(image, "utf8") > MAX_IMAGE_SIZE) {
+      if (typeof callback === "function") {
+        callback({
+          ok: false,
+          error: "Image is too large. Maximum size is 5 MB."
+        });
+      }
+      return;
+    }
+
+    if (socket.data.botMode) {
+      if (typeof callback === "function") {
+        callback({ ok: false, error: "Images are not available with the bot." });
+      }
+      return;
+    }
+
+    const partnerId = partners.get(socket.id);
+    const partner = partnerId
+      ? io.sockets.sockets.get(partnerId)
+      : null;
+
+    if (!partner || !partner.connected) {
+      if (typeof callback === "function") {
+        callback({ ok: false, error: "Stranger is disconnected." });
+      }
+      return;
+    }
+
+    partner.emit("chat-image", {
+      id,
+      image,
+      senderName: socket.data.displayName,
+      senderId: socket.id
+    });
+
+    if (typeof callback === "function") {
+      callback({ ok: true });
+    }
+  });
+
+  // Saved Chat List direct messages.
+  socket.on("direct-message", (message) => {
+    sendDirectMessage(socket, message, "text");
+  });
+
+  socket.on("direct-image", (message) => {
+    sendDirectMessage(socket, message, "image");
+  });
+
   socket.on("message-seen", (messageId) => {
     if (typeof messageId !== "string") return;
 
@@ -289,6 +517,7 @@ io.on("connection", (socket) => {
     if (!partnerId) return;
 
     const partner = io.sockets.sockets.get(partnerId);
+
     if (partner && partner.connected) {
       partner.emit("message-status", {
         id: messageId.slice(0, 100),
@@ -310,6 +539,14 @@ io.on("connection", (socket) => {
     clearBotTimer(socket.id);
     disconnectPartner(socket);
     endBotChat(socket);
+
+    const userId = socket.data.userId;
+
+    if (userId && activeUsers.get(userId) === socket.id) {
+      activeUsers.delete(userId);
+      broadcastUserStatus(userId, false);
+    }
+
     broadcastOnlineCount();
   });
 });
