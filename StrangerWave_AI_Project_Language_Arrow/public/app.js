@@ -1,3 +1,4 @@
+
 const socket = io();
 
 const statusEl = document.getElementById("status");
@@ -7,11 +8,6 @@ const form = document.getElementById("messageForm");
 const sendButton = document.getElementById("sendButton");
 const findButton = document.getElementById("findButton");
 const termsCheckbox = document.getElementById("termsCheckbox");
-findButton.disabled = !termsCheckbox.checked;
-
-termsCheckbox.addEventListener("change", () => {
-  findButton.disabled = !termsCheckbox.checked;
-});
 const nextButton = document.getElementById("nextButton");
 const disconnectButton = document.getElementById("disconnectButton");
 const languageButton = document.getElementById("languageButton");
@@ -25,8 +21,522 @@ const nameStatusEl = document.getElementById("nameStatus");
 
 let connectedToStranger = false;
 let currentPartnerName = "";
+let currentPartnerUserId = "";
+let directChatMode = false;
+
 const messageElements = new Map();
 const seenMessages = new Set();
+
+findButton.disabled = !termsCheckbox.checked;
+
+termsCheckbox.addEventListener("change", () => {
+  findButton.disabled = !termsCheckbox.checked;
+});
+
+// --------------------------------------------------
+// USER ID
+// --------------------------------------------------
+
+function createUserId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+
+  return "user-" + Date.now() + "-" +
+    Math.random().toString(36).slice(2);
+}
+
+let myUserId = localStorage.getItem("strangerwave_user_id");
+
+if (!myUserId) {
+  myUserId = createUserId();
+  localStorage.setItem("strangerwave_user_id", myUserId);
+}
+
+// --------------------------------------------------
+// INDEXED DB - CHAT HISTORY
+// --------------------------------------------------
+
+let chatDB = null;
+
+function openChatDB() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("StrangerWaveChats", 1);
+
+    request.onupgradeneeded = () => {
+      const db = request.result;
+
+      if (!db.objectStoreNames.contains("messages")) {
+        db.createObjectStore("messages", {
+          keyPath: "key"
+        });
+      }
+    };
+
+    request.onsuccess = () => {
+      chatDB = request.result;
+      resolve(chatDB);
+    };
+
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function saveChatMessage(partnerId, message) {
+  if (!chatDB || !partnerId) return;
+
+  return new Promise((resolve) => {
+    try {
+      const transaction = chatDB.transaction(
+        "messages",
+        "readwrite"
+      );
+
+      transaction.objectStore("messages").put({
+        ...message,
+        key: `${partnerId}_${message.id}`
+      });
+
+      transaction.oncomplete = resolve;
+      transaction.onerror = resolve;
+    } catch (error) {
+      console.error("Chat save error:", error);
+      resolve();
+    }
+  });
+}
+
+function getChatMessages(partnerId) {
+  return new Promise((resolve) => {
+    if (!chatDB || !partnerId) {
+      resolve([]);
+      return;
+    }
+
+    try {
+      const transaction = chatDB.transaction(
+        "messages",
+        "readonly"
+      );
+
+      const store = transaction.objectStore("messages");
+      const request = store.getAll();
+
+      request.onsuccess = () => {
+        const result = request.result
+          .filter(item => item.partnerId === partnerId)
+          .sort((a, b) => a.time - b.time);
+
+        resolve(result);
+      };
+
+      request.onerror = () => resolve([]);
+    } catch (error) {
+      resolve([]);
+    }
+  });
+}
+
+// --------------------------------------------------
+// CHAT LIST
+// --------------------------------------------------
+
+let chatContacts = [];
+
+try {
+  chatContacts = JSON.parse(
+    localStorage.getItem("strangerwave_contacts") || "[]"
+  );
+} catch {
+  chatContacts = [];
+}
+
+function saveContacts() {
+  localStorage.setItem(
+    "strangerwave_contacts",
+    JSON.stringify(chatContacts)
+  );
+}
+
+function addContact(userId, name) {
+  if (!userId || userId === myUserId) return;
+
+  let contact = chatContacts.find(
+    item => item.userId === userId
+  );
+
+  if (!contact) {
+    contact = {
+      userId,
+      name: name || "User",
+      status: "offline",
+      blocked: false,
+      removed: false
+    };
+
+    chatContacts.push(contact);
+  } else {
+    contact.name = name || contact.name;
+  }
+
+  saveContacts();
+  renderChatList();
+}
+
+function renderChatList() {
+  const list = document.getElementById("swContactList");
+  if (!list) return;
+
+  list.innerHTML = "";
+
+  const visibleContacts = chatContacts.filter(
+    item => !item.removed
+  );
+
+  if (!visibleContacts.length) {
+    const empty = document.createElement("p");
+    empty.textContent = "Your Chat List is empty.";
+    list.appendChild(empty);
+    return;
+  }
+
+  visibleContacts.forEach((contact, index) => {
+    const row = document.createElement("div");
+    row.className = "sw-contact-row";
+
+    const openButton = document.createElement("button");
+    openButton.type = "button";
+    openButton.className = "sw-contact-open";
+
+    const dot = document.createElement("span");
+    dot.className = "sw-status-dot";
+
+    if (contact.blocked || contact.removed) {
+      dot.classList.add("sw-white");
+    } else {
+      dot.classList.add(
+        contact.status === "online" ? "sw-green" : "sw-red"
+      );
+    }
+
+    const name = document.createElement("span");
+    name.textContent = contact.name || `User ${index + 1}`;
+
+    openButton.append(dot, name);
+
+    openButton.disabled = contact.blocked;
+
+    openButton.addEventListener("click", () => {
+      openDirectChat(contact);
+    });
+
+    const removeButton = document.createElement("button");
+    removeButton.type = "button";
+    removeButton.textContent = "Remove";
+
+    removeButton.addEventListener("click", () => {
+      contact.removed = true;
+      contact.status = "offline";
+      saveContacts();
+      renderChatList();
+
+      if (currentPartnerUserId === contact.userId) {
+        directChatMode = false;
+        currentPartnerUserId = "";
+        resetChat("This contact was removed from your list.");
+      }
+    });
+
+    const blockButton = document.createElement("button");
+    blockButton.type = "button";
+    blockButton.textContent = contact.blocked ? "Unblock" : "Block";
+
+    blockButton.addEventListener("click", () => {
+      contact.blocked = !contact.blocked;
+      saveContacts();
+      renderChatList();
+
+      if (contact.blocked &&
+          currentPartnerUserId === contact.userId) {
+        directChatMode = false;
+        currentPartnerUserId = "";
+        resetChat("This contact is blocked.");
+      }
+    });
+
+    row.append(openButton, removeButton, blockButton);
+    list.appendChild(row);
+  });
+}
+
+function createChatListUI() {
+  if (document.getElementById("swChatListButton")) return;
+
+  const button = document.createElement("button");
+  button.id = "swChatListButton";
+  button.type = "button";
+  button.textContent = "👥 Chat List";
+
+  const panel = document.createElement("div");
+  panel.id = "swChatListPanel";
+  panel.className = "sw-chat-list hidden";
+
+  const heading = document.createElement("h3");
+  heading.textContent = "Chat List";
+
+  const close = document.createElement("button");
+  close.type = "button";
+  close.textContent = "✕";
+  close.addEventListener("click", () => {
+    panel.classList.add("hidden");
+  });
+
+  const list = document.createElement("div");
+  list.id = "swContactList";
+
+  heading.appendChild(close);
+  panel.append(heading, list);
+
+  button.addEventListener("click", () => {
+    panel.classList.toggle("hidden");
+
+    const ids = chatContacts
+      .filter(item => !item.removed)
+      .map(item => item.userId);
+
+    socket.emit("check-user-presence", ids);
+  });
+
+  const chatCard = messages.parentElement;
+  chatCard.insertBefore(button, messages);
+  chatCard.insertBefore(panel, messages);
+
+  renderChatList();
+}
+
+// --------------------------------------------------
+// IMAGE BUTTON AND VIEWER
+// --------------------------------------------------
+
+function createImageUI() {
+  if (document.getElementById("swImageButton")) return;
+
+  const imageInput = document.createElement("input");
+  imageInput.type = "file";
+  imageInput.id = "swImageInput";
+  imageInput.accept = "image/jpeg,image/png,image/webp,image/gif";
+  imageInput.hidden = true;
+
+  const imageButton = document.createElement("button");
+  imageButton.type = "button";
+  imageButton.id = "swImageButton";
+  imageButton.textContent = "📷";
+  imageButton.title = "Send image";
+  imageButton.disabled = true;
+
+  imageButton.addEventListener("click", () => {
+    imageInput.click();
+  });
+
+  imageInput.addEventListener("change", async () => {
+    const file = imageInput.files?.[0];
+    if (!file) return;
+
+    if (file.size > 5 * 1024 * 1024) {
+      setStatus("Image must be smaller than 5 MB.");
+      imageInput.value = "";
+      return;
+    }
+
+    if (!file.type.startsWith("image/")) {
+      setStatus("Please select an image.");
+      imageInput.value = "";
+      return;
+    }
+
+    if (!connectedToStranger && !directChatMode) {
+      setStatus("Connect to a user before sending an image.");
+      imageInput.value = "";
+      return;
+    }
+
+    const id = createMessageId();
+    const wrapper = addImageMessage(
+      "",
+      "mine",
+      { id, loading: true }
+    );
+
+    try {
+      const imageData = await readImageFile(file);
+
+      const finishSending = (result) => {
+        const loading = wrapper.querySelector(".sw-image-loading");
+        if (loading) loading.remove();
+
+        if (!result?.ok) {
+          updateMessageStatus(id, "failed");
+          setStatus(result?.error || "Image could not be sent.");
+          return;
+        }
+
+        const img = wrapper.querySelector("img");
+        if (img) img.src = imageData;
+
+        saveChatMessage(currentPartnerUserId, {
+          id,
+          partnerId: currentPartnerUserId,
+          type: "image",
+          image: imageData,
+          kind: "mine",
+          time: Date.now()
+        });
+
+        updateMessageStatus(id, "sent");
+      };
+
+      if (directChatMode) {
+        socket.emit("direct-image", {
+          id,
+          toUserId: currentPartnerUserId,
+          image: imageData
+        });
+
+        pendingDirectImages.set(id, {
+          finishSending,
+          imageData,
+          wrapper
+        });
+      } else {
+        socket.emit("chat-image", {
+          id,
+          image: imageData
+        }, finishSending);
+      }
+    } catch (error) {
+      wrapper.querySelector(".sw-image-loading")?.remove();
+      updateMessageStatus(id, "failed");
+      setStatus("Could not read this image.");
+    }
+
+    imageInput.value = "";
+  });
+
+  const composer = form.querySelector("button[type='submit']");
+
+  if (composer) {
+    composer.before(imageButton);
+  } else {
+    form.appendChild(imageButton);
+  }
+
+  form.appendChild(imageInput);
+}
+
+const pendingDirectImages = new Map();
+
+function readImageFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = reject;
+
+    reader.readAsDataURL(file);
+  });
+}
+
+function addImageMessage(image, kind, options = {}) {
+  const welcome = messages.querySelector(".welcome");
+  if (welcome) welcome.remove();
+
+  const wrapper = document.createElement("div");
+  wrapper.className = `message ${kind}`;
+
+  if (options.id) wrapper.dataset.messageId = options.id;
+
+  if (options.senderName && kind === "theirs") {
+    const name = document.createElement("div");
+    name.className = "message-sender";
+    name.textContent = options.senderName;
+    wrapper.appendChild(name);
+  }
+
+  const img = document.createElement("img");
+  img.className = "sw-chat-image";
+  img.alt = "Shared image";
+  img.src = image || "";
+  img.loading = "lazy";
+
+  img.addEventListener("click", () => {
+    openImageViewer(img.src);
+  });
+
+  wrapper.appendChild(img);
+
+  if (options.loading) {
+    const loading = document.createElement("div");
+    loading.className = "sw-image-loading";
+    loading.textContent = "Sending image…";
+    wrapper.appendChild(loading);
+  }
+
+  if (kind === "mine" && options.id) {
+    const receipt = document.createElement("div");
+    receipt.className = "message-receipt";
+    receipt.textContent = "Sending…";
+    receipt.dataset.receiptId = options.id;
+    wrapper.appendChild(receipt);
+  }
+
+  messages.appendChild(wrapper);
+  messages.scrollTop = messages.scrollHeight;
+
+  if (options.id) messageElements.set(options.id, wrapper);
+
+  return wrapper;
+}
+
+function openImageViewer(src) {
+  if (!src) return;
+
+  let viewer = document.getElementById("swImageViewer");
+
+  if (!viewer) {
+    viewer = document.createElement("div");
+    viewer.id = "swImageViewer";
+    viewer.className = "sw-image-viewer";
+
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "✕";
+
+    const image = document.createElement("img");
+    image.alt = "Full size image";
+
+    viewer.append(close, image);
+    document.body.appendChild(viewer);
+
+    close.addEventListener("click", () => {
+      viewer.classList.remove("sw-viewer-open");
+    });
+
+    viewer.addEventListener("click", event => {
+      if (event.target === viewer) {
+        viewer.classList.remove("sw-viewer-open");
+      }
+    });
+  }
+
+  viewer.querySelector("img").src = src;
+  viewer.classList.add("sw-viewer-open");
+}
+
+// --------------------------------------------------
+// MESSAGE DISPLAY
+// --------------------------------------------------
+
+function createMessageId() {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function setStatus(message) {
   statusEl.textContent = message;
@@ -89,15 +599,75 @@ function updateMessageStatus(id, status) {
   receipt.classList.toggle("is-failed", status === "failed");
 }
 
+async function showSavedMessages(partnerId) {
+  messages.innerHTML = "";
+  messageElements.clear();
+
+  const history = await getChatMessages(partnerId);
+
+  history.forEach(item => {
+    if (item.type === "image") {
+      addImageMessage(item.image, item.kind, {
+        id: item.id,
+        senderName: item.senderName
+      });
+    } else {
+      addMessage(item.text, item.kind, {
+        id: item.id,
+        senderName: item.senderName
+      });
+    }
+  });
+
+  if (!history.length) {
+    addMessage("No previous messages.", "system");
+  }
+}
+
+// --------------------------------------------------
+// DIRECT CHAT
+// --------------------------------------------------
+
+async function openDirectChat(contact) {
+  if (contact.blocked || contact.removed) return;
+
+  directChatMode = true;
+  connectedToStranger = false;
+  currentPartnerUserId = contact.userId;
+  currentPartnerName = contact.name;
+
+  input.disabled = false;
+  sendButton.disabled = false;
+  input.placeholder = `Message ${contact.name}…`;
+  nextButton.disabled = true;
+  disconnectButton.disabled = true;
+  findButton.disabled = true;
+  document.getElementById("swImageButton").disabled = false;
+
+  setStatus(`Chatting with ${contact.name}`);
+
+  document.getElementById("swChatListPanel")?.classList.add("hidden");
+
+  await showSavedMessages(contact.userId);
+  input.focus();
+}
+
 function resetChat(message) {
   connectedToStranger = false;
+  directChatMode = false;
   currentPartnerName = "";
+  currentPartnerUserId = "";
+
   input.disabled = true;
   sendButton.disabled = true;
   input.placeholder = "Find a stranger first…";
   nextButton.disabled = true;
   disconnectButton.disabled = true;
   findButton.disabled = !termsCheckbox.checked;
+
+  const imageButton = document.getElementById("swImageButton");
+  if (imageButton) imageButton.disabled = true;
+
   findButton.textContent = "✦ Find Stranger";
 
   if (message) addMessage(message, "system");
@@ -110,6 +680,10 @@ function getProfileOptions() {
   };
 }
 
+// --------------------------------------------------
+// BUTTON EVENTS
+// --------------------------------------------------
+
 findButton.addEventListener("click", () => {
   if (!termsCheckbox.checked) {
     setStatus("Please accept the Terms & Conditions first.");
@@ -117,23 +691,35 @@ findButton.addEventListener("click", () => {
     return;
   }
 
+  directChatMode = false;
+  currentPartnerUserId = "";
+
   messages.innerHTML = "";
   messageElements.clear();
   seenMessages.clear();
+
   findButton.disabled = true;
   setStatus("Searching for a stranger…");
+
   socket.emit("find-stranger", getProfileOptions());
 });
 
 nextButton.addEventListener("click", () => {
+  directChatMode = false;
+  currentPartnerUserId = "";
+
   messages.innerHTML = "";
   messageElements.clear();
   seenMessages.clear();
+
   connectedToStranger = false;
   input.disabled = true;
   sendButton.disabled = true;
   nextButton.disabled = true;
   disconnectButton.disabled = true;
+
+  document.getElementById("swImageButton").disabled = true;
+
   setStatus("Finding someone new…");
   socket.emit("next-stranger", getProfileOptions());
 });
@@ -144,20 +730,56 @@ disconnectButton.addEventListener("click", () => {
   setStatus("Disconnected");
 });
 
-form.addEventListener("submit", (event) => {
+// --------------------------------------------------
+// TEXT MESSAGES
+// --------------------------------------------------
+
+form.addEventListener("submit", async (event) => {
   event.preventDefault();
 
   const text = input.value.trim();
-  if (!text || !connectedToStranger) return;
 
-  const id = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  if (!text || (!connectedToStranger && !directChatMode)) return;
+
+  const id = createMessageId();
 
   addMessage(text, "mine", { id });
-  socket.emit("chat-message", { id, text });
+
+  if (directChatMode) {
+    const contact = chatContacts.find(
+      item => item.userId === currentPartnerUserId
+    );
+
+    if (!contact || contact.blocked || contact.removed) {
+      updateMessageStatus(id, "failed");
+      return;
+    }
+
+    await saveChatMessage(currentPartnerUserId, {
+      id,
+      partnerId: currentPartnerUserId,
+      text,
+      type: "text",
+      kind: "mine",
+      time: Date.now()
+    });
+
+    socket.emit("direct-message", {
+      id,
+      toUserId: currentPartnerUserId,
+      text
+    });
+  } else {
+    socket.emit("chat-message", { id, text });
+  }
 
   input.value = "";
   input.focus();
 });
+
+// --------------------------------------------------
+// NAME
+// --------------------------------------------------
 
 saveNameButton?.addEventListener("click", () => {
   const name = displayNameInput.value.trim();
@@ -170,11 +792,32 @@ saveNameButton?.addEventListener("click", () => {
   socket.emit("set-name", name, (result) => {
     if (result?.ok) {
       displayNameInput.value = result.name;
-      nameStatusEl.textContent = `Your name is saved as ${result.name}.`;
+      nameStatusEl.textContent =
+        `Your name is saved as ${result.name}.`;
     } else {
-      nameStatusEl.textContent = result?.error || "Could not save your name.";
+      nameStatusEl.textContent =
+        result?.error || "Could not save your name.";
     }
   });
+});
+
+// --------------------------------------------------
+// SOCKET EVENTS
+// --------------------------------------------------
+
+socket.on("connect", () => {
+  socket.emit("register-user", myUserId);
+});
+
+socket.on("user-registration", (result) => {
+  if (result?.ok) {
+    socket.emit(
+      "check-user-presence",
+      chatContacts
+        .filter(item => !item.removed)
+        .map(item => item.userId)
+    );
+  }
 });
 
 socket.on("your-name", (name) => {
@@ -184,7 +827,9 @@ socket.on("your-name", (name) => {
 });
 
 socket.on("online-count", (count) => {
-  if (onlineCountEl) onlineCountEl.textContent = `Online: ${count}`;
+  if (onlineCountEl) {
+    onlineCountEl.textContent = `Online: ${count}`;
+  }
 });
 
 socket.on("status", (message) => {
@@ -200,8 +845,15 @@ socket.on("status", (message) => {
 });
 
 socket.on("matched", (data) => {
+  directChatMode = false;
   connectedToStranger = true;
+
   currentPartnerName = data?.partnerName || "";
+  currentPartnerUserId = data?.partnerUserId || "";
+
+  if (currentPartnerUserId) {
+    addContact(currentPartnerUserId, currentPartnerName);
+  }
 
   input.disabled = false;
   sendButton.disabled = false;
@@ -210,6 +862,8 @@ socket.on("matched", (data) => {
   disconnectButton.disabled = false;
   findButton.disabled = true;
   findButton.textContent = "✓ Connected";
+
+  document.getElementById("swImageButton").disabled = false;
 
   addMessage(
     currentPartnerName
@@ -221,9 +875,8 @@ socket.on("matched", (data) => {
   input.focus();
 });
 
-socket.on("chat-message", (message) => {
-  // Supports object messages from the updated server.
-  // A string fallback keeps older server messages readable.
+// Random chat text received.
+socket.on("chat-message", async (message) => {
   if (typeof message === "string") {
     addMessage(message, "theirs");
     return;
@@ -236,10 +889,44 @@ socket.on("chat-message", (message) => {
     senderName: message.senderName
   });
 
-  // Send a read receipt only for messages from a real partner.
-  if (message.senderId && message.id && !seenMessages.has(message.id)) {
+  if (currentPartnerUserId && message.id) {
+    await saveChatMessage(currentPartnerUserId, {
+      id: message.id,
+      partnerId: currentPartnerUserId,
+      text: message.text,
+      type: "text",
+      kind: "theirs",
+      senderName: message.senderName || "",
+      time: Date.now()
+    });
+  }
+
+  if (message.senderId && message.id &&
+      !seenMessages.has(message.id)) {
     seenMessages.add(message.id);
     socket.emit("message-seen", message.id);
+  }
+});
+
+// Random chat image received.
+socket.on("chat-image", async (message) => {
+  if (!message || !message.image) return;
+
+  addImageMessage(message.image, "theirs", {
+    id: message.id,
+    senderName: message.senderName
+  });
+
+  if (currentPartnerUserId && message.id) {
+    await saveChatMessage(currentPartnerUserId, {
+      id: message.id,
+      partnerId: currentPartnerUserId,
+      type: "image",
+      image: message.image,
+      kind: "theirs",
+      senderName: message.senderName || "",
+      time: Date.now()
+    });
   }
 });
 
@@ -248,14 +935,121 @@ socket.on("message-status", (data) => {
   updateMessageStatus(data.id, data.status);
 });
 
+// Direct chat text or image received.
+socket.on("direct-chat-message", async (message) => {
+  if (!message || !message.senderUserId) return;
+
+  const senderId = message.senderUserId;
+  const contact = chatContacts.find(
+    item => item.userId === senderId
+  );
+
+  if (contact?.blocked || contact?.removed) return;
+
+  addContact(senderId, message.senderName || "User");
+
+  if (message.type === "image" && message.image) {
+    await saveChatMessage(senderId, {
+      id: message.id,
+      partnerId: senderId,
+      type: "image",
+      image: message.image,
+      kind: "theirs",
+      senderName: message.senderName || "",
+      time: Date.now()
+    });
+
+    if (directChatMode && currentPartnerUserId === senderId) {
+      addImageMessage(message.image, "theirs", {
+        id: message.id,
+        senderName: message.senderName
+      });
+    }
+  } else if (typeof message.text === "string") {
+    await saveChatMessage(senderId, {
+      id: message.id,
+      partnerId: senderId,
+      text: message.text,
+      type: "text",
+      kind: "theirs",
+      senderName: message.senderName || "",
+      time: Date.now()
+    });
+
+    if (directChatMode && currentPartnerUserId === senderId) {
+      addMessage(message.text, "theirs", {
+        id: message.id,
+        senderName: message.senderName
+      });
+    }
+  }
+});
+
+socket.on("direct-message-status", (data) => {
+  if (!data?.id) return;
+
+  const pending = pendingDirectImages.get(data.id);
+
+  if (pending) {
+    pending.finishSending({
+      ok: data.status === "sent",
+      error: data.error
+    });
+
+    pendingDirectImages.delete(data.id);
+  } else {
+    updateMessageStatus(data.id, data.status);
+  }
+});
+
+// Presence status.
+socket.on("user-presence", (data) => {
+  if (!data?.userId) return;
+
+  const contact = chatContacts.find(
+    item => item.userId === data.userId
+  );
+
+  if (contact) {
+    contact.status = data.online ? "online" : "offline";
+    saveContacts();
+    renderChatList();
+  }
+});
+
+socket.on("user-presence-list", (result) => {
+  if (!result) return;
+
+  chatContacts.forEach(contact => {
+    if (Object.hasOwn(result, contact.userId)) {
+      contact.status = result[contact.userId]
+        ? "online"
+        : "offline";
+    }
+  });
+
+  saveContacts();
+  renderChatList();
+});
+
 socket.on("partner-left", () => {
-  resetChat("The stranger disconnected. Press Find Stranger to meet someone else.");
+  resetChat(
+    "The stranger disconnected. Press Find Stranger to meet someone else."
+  );
   setStatus("Stranger disconnected");
+});
+
+socket.on("session-replaced", () => {
+  setStatus("Your account is active in another browser session.");
 });
 
 socket.on("connect_error", () => {
   setStatus("Can't connect to the server. Please refresh the page.");
 });
+
+// --------------------------------------------------
+// LANGUAGE MENU
+// --------------------------------------------------
 
 languageButton.addEventListener("click", () => {
   const hidden = languageMenu.classList.toggle("hidden");
@@ -272,3 +1066,25 @@ document.addEventListener("click", (event) => {
 languageSelect.addEventListener("change", () => {
   languageButton.textContent = `↗ ${languageSelect.value}`;
 });
+
+// --------------------------------------------------
+// START
+// --------------------------------------------------
+
+async function startStrangerWave() {
+  try {
+    await openChatDB();
+  } catch (error) {
+    console.error("IndexedDB unavailable:", error);
+    setStatus("Chat history storage is unavailable in this browser.");
+  }
+
+  createChatListUI();
+  createImageUI();
+
+  if (!connectedToStranger && !directChatMode) {
+    document.getElementById("swImageButton").disabled = true;
+  }
+}
+
+startStrangerWave();
