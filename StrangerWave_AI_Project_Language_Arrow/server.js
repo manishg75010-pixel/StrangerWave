@@ -155,14 +155,16 @@ function startBotChat(socket) {
 
   socket.emit("matched");
   socket.emit(
-    "status",
-    "No stranger found in 30 seconds. Your free virtual companion is ready."
-  );
-  socket.emit("chat-message", {
-    id: `bot-welcome-${Date.now()}`,
-    text: "Hi! 👋 I'm StrangerWave's free virtual companion, not a real person. What would you like to talk about?",
-    senderName: "StrangerWave Bot"
-  });
+  "status",
+  "No stranger found in 30 seconds. You can chat now."
+);
+  
+socket.emit("chat-message", {
+  id: `bot-welcome-${Date.now()}`,
+  text: "Hi! 👋",
+  senderName: "StrangerWave Bot"
+});
+
 }
 
 function findStranger(socket, profile = {}) {
