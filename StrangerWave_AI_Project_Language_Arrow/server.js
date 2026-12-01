@@ -154,12 +154,7 @@ function startBotChat(socket) {
   socket.data.botReplyIndex = 0;
 
   socket.emit("matched");
-  socket.emit(
-  "status",
-  "No stranger found in 30 seconds. You can chat now."
-);
-  
-socket.emit("chat-message", {
+  socket.emit("chat-message", {
   id: `bot-welcome-${Date.now()}`,
   text: "Hi! 👋",
   senderName: "StrangerWave Bot"
