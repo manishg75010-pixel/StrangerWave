@@ -94,6 +94,17 @@ if (!myUserId) {
 // --------------------------------------------------
 
 let chatDB = null;
+const chatHistoryVersions = new Map();
+let currentPartnerHistoryReady = Promise.resolve();
+
+function getChatHistoryVersion(partnerId) {
+  return chatHistoryVersions.get(partnerId) || 0;
+}
+
+function invalidateChatHistory(partnerId) {
+  if (!partnerId) return;
+  chatHistoryVersions.set(partnerId, getChatHistoryVersion(partnerId) + 1);
+}
 
 function openChatDB() {
   return new Promise((resolve, reject) => {
@@ -130,6 +141,7 @@ function saveChatMessage(partnerId, message) {
 
       transaction.objectStore("messages").put({
         ...message,
+        partnerId,
         key: `${partnerId}_${message.id}`
       });
 
@@ -171,6 +183,47 @@ function getChatMessages(partnerId) {
       resolve([]);
     }
   });
+}
+
+function deleteChatMessages(partnerId) {
+  if (!chatDB || !partnerId) return Promise.resolve();
+
+  return new Promise((resolve) => {
+    try {
+      const transaction = chatDB.transaction("messages", "readwrite");
+      const store = transaction.objectStore("messages");
+      const request = store.getAll();
+
+      request.onsuccess = () => {
+        request.result.forEach((item) => {
+          if (
+            item.partnerId === partnerId ||
+            String(item.key || "").startsWith(`${partnerId}_`)
+          ) {
+            store.delete(item.key);
+          }
+        });
+      };
+
+      transaction.oncomplete = resolve;
+      transaction.onerror = resolve;
+      transaction.onabort = resolve;
+    } catch (error) {
+      console.error("Chat history delete error:", error);
+      resolve();
+    }
+  });
+}
+
+async function clearChatHistoryForUser(partnerId, notifyServer = true) {
+  if (!partnerId) return;
+
+  invalidateChatHistory(partnerId);
+  await deleteChatMessages(partnerId);
+
+  if (notifyServer && socket.connected) {
+    socket.emit("clear-user-history", partnerId);
+  }
 }
 
 // --------------------------------------------------
@@ -283,19 +336,23 @@ function renderChatList() {
     removeButton.textContent = "Remove";
     removeButton.disabled = Boolean(contact.blocked);
 
-    removeButton.addEventListener("click", () => {
+    removeButton.addEventListener("click", async () => {
       contact.removed = true;
       contact.status = "offline";
       saveContacts();
+
+      if (currentPartnerUserId === contact.userId) {
+        if (connectedToStranger && !directChatMode) {
+          socket.emit("disconnect-stranger");
+        }
+        resetChat("This contact was removed. Chat history deleted.");
+      }
+
+      await clearChatHistoryForUser(contact.userId, true);
+
       renderChatList();
       syncFindButtonState();
       syncBlockedUsersWithServer();
-
-      if (directChatMode && currentPartnerUserId === contact.userId) {
-        directChatMode = false;
-        currentPartnerUserId = "";
-        resetChat("This contact was removed from your list.");
-      }
     });
 
     const blockButton = document.createElement("button");
@@ -303,19 +360,24 @@ function renderChatList() {
     blockButton.textContent = contact.blocked ? "Blocked" : "Block";
     blockButton.disabled = Boolean(contact.blocked);
 
-    blockButton.addEventListener("click", () => {
+    blockButton.addEventListener("click", async () => {
       if (contact.blocked) return;
+
       contact.blocked = true;
       saveContacts();
+
+      // Block does not prevent future random matching with this user.
+      if (currentPartnerUserId === contact.userId) {
+        if (connectedToStranger && !directChatMode) {
+          socket.emit("disconnect-stranger");
+        }
+        resetChat("This contact is blocked. Chat history deleted.");
+      }
+
+      await clearChatHistoryForUser(contact.userId, true);
+
       renderChatList();
       syncBlockedUsersWithServer();
-
-      // Blocking stops Direct Messages only. An active random chat may continue.
-      if (directChatMode && currentPartnerUserId === contact.userId) {
-        directChatMode = false;
-        currentPartnerUserId = "";
-        resetChat("This contact is blocked. Random matching is still available.");
-      }
     });
 
     row.append(openButton, removeButton, blockButton);
@@ -415,6 +477,10 @@ function createImageUI() {
     }
 
     const id = createMessageId();
+    const partnerId = currentPartnerUserId;
+    const historyVersion = getChatHistoryVersion(partnerId);
+    const sendingDirect = directChatMode;
+
     const wrapper = addImageMessage(
       "",
       "mine",
@@ -437,22 +503,27 @@ function createImageUI() {
         const img = wrapper.querySelector("img");
         if (img) img.src = imageData;
 
-        saveChatMessage(currentPartnerUserId, {
-          id,
-          partnerId: currentPartnerUserId,
-          type: "image",
-          image: imageData,
-          kind: "mine",
-          time: Date.now()
-        });
+        if (
+          partnerId &&
+          getChatHistoryVersion(partnerId) === historyVersion
+        ) {
+          saveChatMessage(partnerId, {
+            id,
+            partnerId,
+            type: "image",
+            image: imageData,
+            kind: "mine",
+            time: Date.now()
+          });
+        }
 
         updateMessageStatus(id, "sent");
       };
 
-      if (directChatMode) {
+      if (sendingDirect) {
         socket.emit("direct-image", {
           id,
-          toUserId: currentPartnerUserId,
+          toUserId: partnerId,
           image: imageData
         });
 
@@ -713,6 +784,9 @@ function resetChat(message) {
   currentPartnerName = "";
   currentPartnerUserId = "";
 
+  messages.innerHTML = "";
+  messageElements.clear();
+
   input.disabled = true;
   sendButton.disabled = true;
   input.placeholder = "Find a stranger first…";
@@ -823,12 +897,15 @@ form.addEventListener("submit", async (event) => {
   if (!text || (!connectedToStranger && !directChatMode)) return;
 
   const id = createMessageId();
+  const partnerId = currentPartnerUserId;
+  const historyVersion = getChatHistoryVersion(partnerId);
+  const sendingDirect = directChatMode;
 
   addMessage(text, "mine", { id });
 
-  if (directChatMode) {
+  if (sendingDirect) {
     const contact = chatContacts.find(
-      item => item.userId === currentPartnerUserId
+      item => item.userId === partnerId
     );
 
     if (!contact || contact.blocked || contact.removed) {
@@ -836,21 +913,45 @@ form.addEventListener("submit", async (event) => {
       return;
     }
 
-    await saveChatMessage(currentPartnerUserId, {
+    if (getChatHistoryVersion(partnerId) !== historyVersion) {
+      updateMessageStatus(id, "failed");
+      return;
+    }
+
+    await saveChatMessage(partnerId, {
       id,
-      partnerId: currentPartnerUserId,
+      partnerId,
       text,
       type: "text",
       kind: "mine",
       time: Date.now()
     });
 
+    if (getChatHistoryVersion(partnerId) !== historyVersion) {
+      updateMessageStatus(id, "failed");
+      return;
+    }
+
     socket.emit("direct-message", {
       id,
-      toUserId: currentPartnerUserId,
+      toUserId: partnerId,
       text
     });
   } else {
+    if (
+      partnerId &&
+      getChatHistoryVersion(partnerId) === historyVersion
+    ) {
+      saveChatMessage(partnerId, {
+        id,
+        partnerId,
+        text,
+        type: "text",
+        kind: "mine",
+        time: Date.now()
+      });
+    }
+
     socket.emit("chat-message", { id, text });
   }
 
@@ -926,7 +1027,7 @@ socket.on("status", (message) => {
   syncFindButtonState();
 });
 
-socket.on("matched", (data) => {
+socket.on("matched", async (data) => {
   isSearching = false;
   directChatMode = false;
   connectedToStranger = true;
@@ -934,8 +1035,21 @@ socket.on("matched", (data) => {
   currentPartnerName = data?.partnerName || "";
   currentPartnerUserId = data?.partnerUserId || "";
 
-  if (currentPartnerUserId) {
-    addContact(currentPartnerUserId, currentPartnerName);
+  const matchedPartnerId = currentPartnerUserId;
+
+  if (matchedPartnerId) {
+    currentPartnerHistoryReady = clearChatHistoryForUser(
+      matchedPartnerId,
+      false
+    );
+    await currentPartnerHistoryReady;
+    addContact(matchedPartnerId, currentPartnerName);
+  } else {
+    currentPartnerHistoryReady = Promise.resolve();
+  }
+
+  if (currentPartnerUserId !== matchedPartnerId || !connectedToStranger) {
+    return;
   }
 
   input.disabled = false;
@@ -968,21 +1082,40 @@ socket.on("chat-message", async (message) => {
 
   if (!message || typeof message.text !== "string") return;
 
+  await currentPartnerHistoryReady;
+
+  if (
+    message.senderUserId &&
+    currentPartnerUserId &&
+    message.senderUserId !== currentPartnerUserId
+  ) {
+    return;
+  }
+
   addMessage(message.text, "theirs", {
     id: message.id,
     senderName: message.senderName
   });
 
-  if (currentPartnerUserId && message.id) {
-    await saveChatMessage(currentPartnerUserId, {
-      id: message.id,
-      partnerId: currentPartnerUserId,
-      text: message.text,
-      type: "text",
-      kind: "theirs",
-      senderName: message.senderName || "",
-      time: Date.now()
-    });
+  if (
+    currentPartnerUserId &&
+    message.senderUserId === currentPartnerUserId &&
+    message.id
+  ) {
+    const partnerId = currentPartnerUserId;
+    const historyVersion = getChatHistoryVersion(partnerId);
+
+    if (getChatHistoryVersion(partnerId) === historyVersion) {
+      await saveChatMessage(partnerId, {
+        id: message.id,
+        partnerId,
+        text: message.text,
+        type: "text",
+        kind: "theirs",
+        senderName: message.senderName || "",
+        time: Date.now()
+      });
+    }
   }
 
   if (message.senderId && message.id &&
@@ -996,21 +1129,40 @@ socket.on("chat-message", async (message) => {
 socket.on("chat-image", async (message) => {
   if (!message || !message.image) return;
 
+  await currentPartnerHistoryReady;
+
+  if (
+    message.senderUserId &&
+    currentPartnerUserId &&
+    message.senderUserId !== currentPartnerUserId
+  ) {
+    return;
+  }
+
   addImageMessage(message.image, "theirs", {
     id: message.id,
     senderName: message.senderName
   });
 
-  if (currentPartnerUserId && message.id) {
-    await saveChatMessage(currentPartnerUserId, {
-      id: message.id,
-      partnerId: currentPartnerUserId,
-      type: "image",
-      image: message.image,
-      kind: "theirs",
-      senderName: message.senderName || "",
-      time: Date.now()
-    });
+  if (
+    currentPartnerUserId &&
+    message.senderUserId === currentPartnerUserId &&
+    message.id
+  ) {
+    const partnerId = currentPartnerUserId;
+    const historyVersion = getChatHistoryVersion(partnerId);
+
+    if (getChatHistoryVersion(partnerId) === historyVersion) {
+      await saveChatMessage(partnerId, {
+        id: message.id,
+        partnerId,
+        type: "image",
+        image: message.image,
+        kind: "theirs",
+        senderName: message.senderName || "",
+        time: Date.now()
+      });
+    }
   }
 });
 
@@ -1083,6 +1235,18 @@ socket.on("direct-message-status", (data) => {
     pendingDirectImages.delete(data.id);
   } else {
     updateMessageStatus(data.id, data.status);
+  }
+});
+
+// Another user removed or blocked this account: clear this user's local history too.
+socket.on("clear-chat-history", async (data) => {
+  const partnerId = data?.partnerUserId;
+  if (!partnerId) return;
+
+  await clearChatHistoryForUser(partnerId, false);
+
+  if (currentPartnerUserId === partnerId) {
+    resetChat("This chat was removed by the other user. History deleted.");
   }
 });
 
