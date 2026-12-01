@@ -23,6 +23,7 @@ let connectedToStranger = false;
 let currentPartnerName = "";
 let currentPartnerUserId = "";
 let directChatMode = false;
+let isSearching = false;
 
 const messageElements = new Map();
 const seenMessages = new Set();
@@ -38,11 +39,24 @@ function syncFindButtonState() {
 
   // The random-match controls remain available while a saved Direct Chat is open.
   // Find/Next leave Direct Chat and start a fresh random search.
-  findButton.disabled = !termsCheckbox.checked || full || connectedToStranger;
-  nextButton.disabled = full || (!connectedToStranger && !directChatMode);
-  disconnectButton.disabled = !connectedToStranger && !directChatMode;
+  findButton.disabled =
+    !termsCheckbox.checked ||
+    full ||
+    connectedToStranger ||
+    isSearching;
 
-  if (connectedToStranger) {
+  nextButton.disabled =
+    full ||
+    isSearching ||
+    (!connectedToStranger && !directChatMode);
+
+  disconnectButton.disabled =
+    isSearching ||
+    (!connectedToStranger && !directChatMode);
+
+  if (isSearching) {
+    findButton.textContent = "Searching…";
+  } else if (connectedToStranger) {
     findButton.textContent = "✓ Connected";
   } else if (full) {
     findButton.textContent = "Chat List Full (100/100)";
@@ -693,6 +707,7 @@ async function openDirectChat(contact) {
 }
 
 function resetChat(message) {
+  isSearching = false;
   connectedToStranger = false;
   directChatMode = false;
   currentPartnerName = "";
@@ -724,6 +739,8 @@ function getProfileOptions() {
 // --------------------------------------------------
 
 findButton.addEventListener("click", () => {
+  if (isSearching || connectedToStranger) return;
+
   if (activeContactCount() >= MAX_CHAT_CONTACTS) {
     setStatus("Your Chat List is full (100/100). Remove a contact to find another stranger.");
     syncFindButtonState();
@@ -736,6 +753,7 @@ findButton.addEventListener("click", () => {
     return;
   }
 
+  isSearching = true;
   directChatMode = false;
   connectedToStranger = false;
   currentPartnerUserId = "";
@@ -749,19 +767,22 @@ findButton.addEventListener("click", () => {
   messageElements.clear();
   seenMessages.clear();
 
-  findButton.disabled = true;
+  syncFindButtonState();
   setStatus("Searching for a stranger…");
 
   socket.emit("find-stranger", getProfileOptions());
 });
 
 nextButton.addEventListener("click", () => {
+  if (isSearching || (!connectedToStranger && !directChatMode)) return;
+
   if (activeContactCount() >= MAX_CHAT_CONTACTS) {
     setStatus("Your Chat List is full (100/100). Remove a contact before finding another stranger.");
     syncFindButtonState();
     return;
   }
 
+  isSearching = true;
   directChatMode = false;
   currentPartnerUserId = "";
 
@@ -777,6 +798,7 @@ nextButton.addEventListener("click", () => {
 
   document.getElementById("swImageButton").disabled = true;
 
+  syncFindButtonState();
   setStatus("Finding someone new…");
   socket.emit("next-stranger", getProfileOptions());
 });
@@ -894,18 +916,18 @@ socket.on("online-count", (count) => {
 });
 
 socket.on("status", (message) => {
-  setStatus(message);
+  const statusMessage = String(message || "");
+  setStatus(statusMessage);
 
-  if (message.startsWith("Searching")) {
-    findButton.disabled = true;
-    findButton.textContent = "Searching…";
-  } else if (!connectedToStranger) {
-    findButton.textContent = "✦ Find Stranger";
-    syncFindButtonState();
+  if (statusMessage.startsWith("Searching")) {
+    isSearching = true;
   }
+
+  syncFindButtonState();
 });
 
 socket.on("matched", (data) => {
+  isSearching = false;
   directChatMode = false;
   connectedToStranger = true;
 
@@ -1103,10 +1125,21 @@ socket.on("partner-left", () => {
 });
 
 socket.on("session-replaced", () => {
+  isSearching = false;
+  syncFindButtonState();
   setStatus("Your account is active in another browser session.");
 });
 
+socket.on("disconnect", () => {
+  if (isSearching) {
+    isSearching = false;
+    syncFindButtonState();
+  }
+});
+
 socket.on("connect_error", () => {
+  isSearching = false;
+  syncFindButtonState();
   setStatus("Can't connect to the server. Please refresh the page.");
 });
 
