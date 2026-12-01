@@ -290,9 +290,11 @@ function renderChatList() {
 
   list.innerHTML = "";
 
-  const visibleContacts = chatContacts.filter(
-    item => !item.removed
-  );
+  // Keep the original Chat List unchanged, but display Online users first.
+  // Users with the same status keep their existing relative order.
+  const visibleContacts = chatContacts
+    .filter(item => !item.removed)
+    .sort((a, b) => Number(b.status === "online") - Number(a.status === "online"));
 
   if (!visibleContacts.length) {
     const empty = document.createElement("p");
@@ -311,19 +313,19 @@ function renderChatList() {
 
     const dot = document.createElement("span");
     dot.className = "sw-status-dot";
-
-    if (contact.blocked || contact.removed) {
-      dot.classList.add("sw-white");
-    } else {
-      dot.classList.add(
-        contact.status === "online" ? "sw-green" : "sw-red"
-      );
-    }
+    dot.classList.add(
+      contact.status === "online" ? "sw-green" : "sw-red"
+    );
 
     const name = document.createElement("span");
     name.textContent = `User ${index + 1}`;
 
-    openButton.append(dot, name);
+    const statusLabel = document.createElement("span");
+    statusLabel.className = "sw-contact-status";
+    statusLabel.textContent = contact.status === "online" ? "Online" : "Offline";
+    statusLabel.setAttribute("aria-label", statusLabel.textContent);
+
+    openButton.append(dot, name, statusLabel);
 
     openButton.disabled = contact.blocked;
 

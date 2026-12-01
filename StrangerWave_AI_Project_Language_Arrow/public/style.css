@@ -746,6 +746,9 @@ input:focus-visible {
 }
 
 .sw-contact-open {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex: 1;
   min-width: 0;
   border: 0;
@@ -780,6 +783,17 @@ input:focus-visible {
 .sw-white {
   background: #fff;
   border: 1px solid #aaa;
+}
+
+.sw-contact-status {
+  margin-left: auto;
+  font-size: 12px;
+  font-weight: 600;
+  color: #a1a1aa;
+}
+
+.sw-contact-open:has(.sw-green) .sw-contact-status {
+  color: #22c55e;
 }
 
 .sw-contact-row button:not(.sw-contact-open) {
