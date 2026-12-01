@@ -358,6 +358,24 @@ io.on("connection", (socket) => {
     }
   });
 
+  // Ask the other user's active browser to erase this pair's local chat history.
+  // If that user is offline, their next random match clears the history on match.
+  socket.on("clear-user-history", (value) => {
+    const partnerUserId = cleanUserId(value);
+    if (!partnerUserId || !socket.data.userId) return;
+
+    const targetSocketId = activeUsers.get(partnerUserId);
+    const targetSocket = targetSocketId
+      ? io.sockets.sockets.get(targetSocketId)
+      : null;
+
+    if (targetSocket && targetSocket.connected) {
+      targetSocket.emit("clear-chat-history", {
+        partnerUserId: socket.data.userId
+      });
+    }
+  });
+
   // Keep the user's blocked contacts on the server so Direct Messages are rejected.
   socket.on("set-blocked-users", (userIds) => {
     if (!Array.isArray(userIds)) return;
@@ -458,7 +476,8 @@ io.on("connection", (socket) => {
       id,
       text,
       senderName: socket.data.displayName,
-      senderId: socket.id
+      senderId: socket.id,
+      senderUserId: socket.data.userId || ""
     });
 
     socket.emit("message-status", { id, status: "sent" });
@@ -513,7 +532,8 @@ io.on("connection", (socket) => {
       id,
       image,
       senderName: socket.data.displayName,
-      senderId: socket.id
+      senderId: socket.id,
+      senderUserId: socket.data.userId || ""
     });
 
     if (typeof callback === "function") {
