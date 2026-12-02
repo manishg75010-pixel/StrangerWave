@@ -157,7 +157,6 @@ function startBotChat(socket) {
   socket.emit("chat-message", {
   id: `bot-welcome-${Date.now()}`,
   text: "Hi! 👋",
-  senderName: "StrangerWave Bot"
 });
 
 }
