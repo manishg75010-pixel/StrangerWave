@@ -445,7 +445,6 @@ io.on("connection", (socket) => {
           socket.emit("chat-message", {
             id: `bot-${Date.now()}`,
             text: getBotReply(text, socket),
-            senderName: "StrangerWave Bot"
           });
         }
       }, BOT_REPLY_DELAY);
